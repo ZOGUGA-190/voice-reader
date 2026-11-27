@@ -1,0 +1,142 @@
+// End-to-end smoke test against the built app (npm run build first).
+// The voice model is replaced by a fake worker that returns tones, so the real player,
+// buffering, highlighting and UI are exercised without downloading 90 MB.
+import { createRequire } from 'node:module';
+import { execSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const require = createRequire(import.meta.url);
+let pw;
+try { pw = require('playwright'); } catch { pw = require(execSync('npm root -g').toString().trim() + '/playwright'); }
+
+const root = fileURLToPath(new URL('../..', import.meta.url));
+const shots = process.env.SHOTS || '/tmp';
+const server = spawn('npx', ['vite', 'preview', '--port', '4317', '--strictPort'], { cwd: root, stdio: 'ignore' });
+for (let i = 0; i < 100; i++) {
+  try { if ((await fetch('http://localhost:4317/')).ok) break; } catch { /* not up yet */ }
+  await new Promise((r) => setTimeout(r, 100));
+}
+
+const step = (m) => console.log('·', m);
+const fail = (m) => { console.error('FAIL:', m); process.exitCode = 1; };
+const browser = await pw.chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
+try {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+  await page.addInitScript(() => {
+    window.__synth = [];
+    const Real = window.Worker;
+    window.Worker = function (url, opts) {
+      if (!String(url).includes('kokoro')) return new Real(url, opts);
+      const fake = new EventTarget();
+      const emit = (data) => setTimeout(() => fake.dispatchEvent(new MessageEvent('message', { data })), 5);
+      fake.postMessage = (m) => {
+        if (m.type === 'load') { emit({ type: 'progress', loaded: 5e7, total: 9e7 }); setTimeout(() => emit({ type: 'progress', loaded: 9e7, total: 9e7 }), 30); setTimeout(() => emit({ type: 'ready' }), 60); }
+        if (m.type === 'synth') {
+          window.__synth.push({ text: m.text, at: performance.now() });
+          // 0.25 s of tone per sentence keeps the test fast.
+          const sr = 24000, n = sr / 4, a = new Float32Array(n);
+          for (let i = 0; i < n; i++) a[i] = 0.2 * Math.sin(i / 8);
+          setTimeout(() => fake.dispatchEvent(new MessageEvent('message', { data: { type: 'audio', id: m.id, samples: a, sampleRate: sr, ms: 20 } })), 20);
+        }
+      };
+      fake.terminate = () => {};
+      return fake;
+    };
+  });
+
+  await page.goto('http://localhost:4317/');
+  await page.getByText('Listen to any PDF.').waitFor();
+  await page.screenshot({ path: `${shots}/1-library.png` });
+
+  await page.setInputFiles('input[type=file]', `${root}/tests/fixtures/two-column.pdf`);
+  await page.locator('.reader h2', { hasText: 'Listening to Documents' }).waitFor();
+  const blocks = await page.locator('.reader').innerText();
+  if (blocks.includes('Journal of Everyday Testing')) fail('running header shown');
+  if (!blocks.includes('Skipped while reading')) fail('references not collapsed');
+  if ((await page.locator('.table-wrap td').count()) !== 9) fail('table not rendered');
+  await page.screenshot({ path: `${shots}/2-reader.png` });
+
+  // Play: fake model "downloads", then sentences are synthesized and highlighted in order.
+  step('Play: fake model "downloads", then sentences are synthesized and highlighted in order.');
+  await page.locator('.play').click();
+  await page.waitForFunction(() => document.querySelector('.s.on')?.textContent?.includes('People increasingly'), null, { timeout: 15000 });
+  await page.screenshot({ path: `${shots}/3-playing.png` });
+  await page.waitForFunction(() => document.querySelector('.s.on')?.textContent?.startsWith('We tested'), null, { timeout: 20000 });
+  const synth = await page.evaluate(() => window.__synth.map((s) => s.text));
+  if (!synth.some((t) => t.includes('for example,'))) fail('speech text not normalized');
+  if (synth.some((t) => /Reading aloud/.test(t))) fail('references were synthesized');
+
+  // Pause stops synthesis entirely (battery).
+  step('Pause stops synthesis entirely (battery).');
+  await page.locator('.play').click();
+  const before = await page.evaluate(() => window.__synth.length);
+  await page.waitForTimeout(1500);
+  const after = await page.evaluate(() => window.__synth.length);
+  if (after !== before) fail(`synthesis continued while paused (${before} → ${after})`);
+
+  // Tap a sentence to jump there.
+  step('Tap a sentence to jump there.');
+  await page.locator('.s', { hasText: 'Listening works when the noise is gone.' }).click();
+  await page.waitForFunction(() => document.querySelector('.s.on')?.textContent?.startsWith('Listening works'), null, { timeout: 10000 });
+  await page.locator('.play').click();
+
+  // Replays come from the cache: going back re-synthesizes nothing.
+  step('Replays come from the cache: going back re-synthesizes nothing.');
+  const n0 = await page.evaluate(() => window.__synth.length);
+  await page.locator('.s', { hasText: 'People increasingly' }).click();
+  await page.waitForFunction(() => document.querySelector('.s.on')?.textContent?.includes('Earlier tools'), null, { timeout: 10000 });
+  await page.locator('.play').click();
+  const n1 = await page.evaluate(() => window.__synth.length);
+  if (n1 !== n0) fail(`cached sentences were re-synthesized (${n0} → ${n1})`);
+
+  // Key points mode dims the rest.
+  step('Key points mode dims the rest.');
+  await page.getByRole('button', { name: 'Key' }).click();
+  if ((await page.locator('.s.dim').count()) === 0) fail('key points mode dimmed nothing');
+  await page.screenshot({ path: `${shots}/4-keypoints.png` });
+  await page.getByRole('button', { name: 'Key' }).click();
+
+  // Ask the document.
+  step('Ask the document.');
+  await page.getByRole('button', { name: 'Ask the document' }).click();
+  await page.getByLabel('Question').fill('what about battery?');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  await page.locator('.answer', { hasText: 'Battery life matters' }).first().waitFor();
+  await page.screenshot({ path: `${shots}/5-ask.png` });
+  await page.locator('.scrim').click();
+  await page.waitForTimeout(300);
+
+  // Chapters.
+  step('Chapters.');
+  await page.getByRole('button', { name: 'Chapters' }).click();
+  await page.locator('.chapter', { hasText: '3 Results' }).click();
+  await page.waitForFunction(() => document.querySelector('.s.on')?.textContent?.startsWith('3 Results'), null, { timeout: 5000 });
+
+  // Settings render, and progress persists across reloads.
+  step('Settings render, and progress persists across reloads.');
+  await page.getByRole('button', { name: 'Settings' }).click();
+  await page.getByText('Voice and battery').waitFor();
+  await page.screenshot({ path: `${shots}/6-settings.png` });
+  await page.waitForTimeout(1800);
+  await page.reload();
+  await page.locator('.doc-card').first().waitFor();
+  const card = await page.locator('.doc-card').first().innerText();
+  if (!/listened/.test(card)) fail('progress not saved: ' + card);
+  await page.locator('.doc-card .meta').first().click();
+  await page.waitForFunction(() => document.querySelector('.s.on')?.textContent?.startsWith('3 Results'), null, { timeout: 5000 });
+
+  // Dark mode screenshot.
+  step('Dark mode screenshot.');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.screenshot({ path: `${shots}/7-dark.png` });
+
+  const real = errors.filter((e) => !/favicon|ERR_|net::/.test(e));
+  if (real.length) fail('page errors: ' + real.join(' | '));
+  console.log(process.exitCode ? 'E2E FAILED' : 'E2E OK', `(${synth.length} sentences synthesized during first listen)`);
+} finally {
+  await browser.close();
+  server.kill();
+}

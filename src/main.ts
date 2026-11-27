@@ -1,0 +1,735 @@
+import './ui/styles.css';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import { extractDocument } from './pdf/extract';
+import { Player, type PlayItem, type PlayerState } from './player/player';
+import { estimateSeconds } from './player/buffer';
+import { detectDevice, watchBattery, type PowerMode, type VoicePlan } from './power/power';
+import { DocIndex } from './smart/ask';
+import { keyPoints } from './smart/keypoints';
+import { audioBytes, clearAudio, deleteDoc, getProgress, listDocs, loadDoc, saveDoc } from './store/db';
+import { buildSentences, tableSpeech } from './text/segment';
+import { toSpeech } from './text/speakable';
+import { NATURAL_VOICES, NaturalVoice } from './tts/natural';
+import { SystemVoice, systemVoices, voicesReady } from './tts/system';
+import { DEFAULT_READING, type ReaderDoc, type ReadingOptions, type Sentence } from './types';
+import { h, I, icon } from './ui/dom';
+
+// ---------------- settings ----------------
+
+interface Settings {
+  power: PowerMode;
+  voiceId: string;
+  systemVoice: string;
+  rate: number;
+  keyPoints: boolean;
+  reading: ReadingOptions;
+}
+const SETTINGS_KEY = 'voice-reader:settings';
+function loadSettings(): Settings {
+  const base: Settings = { power: 'auto', voiceId: 'af_heart', systemVoice: '', rate: 1, keyPoints: false, reading: { ...DEFAULT_READING } };
+  try {
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+    return { ...base, ...saved, reading: { ...base.reading, ...saved.reading } };
+  } catch {
+    return base;
+  }
+}
+let settings = loadSettings();
+function saveSettings() {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    /* private mode */
+  }
+}
+
+// ---------------- app wiring ----------------
+
+const app = document.getElementById('app')!;
+const audio = document.getElementById('audio') as HTMLAudioElement;
+const device = await detectDevice();
+const natural = new NaturalVoice();
+const system = new SystemVoice();
+system.voiceName = settings.systemVoice;
+
+interface Current {
+  doc: ReaderDoc;
+  sentences: Sentence[];
+  index: DocIndex;
+  keep: Set<number>;
+  spans: Map<number, HTMLElement[]>;
+  tableEls: Map<number, HTMLElement>;
+}
+let cur: Current | null = null;
+let lit: HTMLElement[] = [];
+let lastUserScroll = 0;
+let ui: ReturnType<typeof buildPlayerBar> | null = null;
+
+const player = new Player(natural, system, audio, device, {
+  state: (s) => ui?.setState(s),
+  item: (it, pos) => {
+    highlight(it);
+    ui?.setPos(pos);
+  },
+  notice: (m) => toast(m),
+  modelProgress: (l, t) => modelOverlay(l, t),
+  plan: (p) => ui?.setPlan(p),
+});
+player.voiceId = settings.voiceId;
+player.rate = settings.rate;
+player.setMode(settings.power);
+
+watchBattery((battery) => player.setDevice({ ...device, battery }));
+
+// Free the voice model's memory when the app is in the background and not speaking.
+// (iOS closes memory-heavy background pages; reloading from cache takes a few seconds.)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && player.state !== 'playing' && player.state !== 'buffering') natural.unload();
+});
+window.addEventListener('scroll', () => (lastUserScroll = Date.now()), { passive: true });
+window.addEventListener('touchmove', () => (lastUserScroll = Date.now()), { passive: true });
+
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+
+// ---------------- library ----------------
+
+async function showLibrary() {
+  player.pause();
+  cur = null;
+  ui = null;
+  const docs = await listDocs();
+  const input = h('input', { type: 'file', accept: 'application/pdf,.pdf', hidden: true, onchange: () => input.files?.[0] && openFile(input.files[0]) });
+
+  const list = docs.length
+    ? h(
+        'ul',
+        { class: 'doc-list' },
+        ...docs.map((d) => {
+          const pct = d.progress && d.progress.total ? Math.round(((d.progress.sentence + 1) / d.progress.total) * 100) : 0;
+          return h(
+            'li',
+            { class: 'doc-card' },
+            h(
+              'button',
+              { class: 'meta', onclick: () => openSaved(d.id) },
+              h('div', { class: 'title' }, d.title),
+              h('div', { class: 'sub' }, `${d.pageCount} ${d.pageCount === 1 ? 'page' : 'pages'}${pct ? ` · ${pct}% listened` : ''}`),
+              h('div', { class: 'bar' }, h('i', { style: `width:${pct}%` })),
+            ),
+            h(
+              'button',
+              {
+                class: 'icon-btn',
+                'aria-label': `Delete ${d.title}`,
+                onclick: async () => {
+                  if (!confirm(`Remove “${d.title}” from this phone?`)) return;
+                  await deleteDoc(d.id);
+                  showLibrary();
+                },
+              },
+              icon(I.trash),
+            ),
+          );
+        }),
+      )
+    : h('div', { class: 'empty' }, 'No documents yet. Open a PDF to start listening.');
+
+  app.replaceChildren(
+    h('header', { class: 'topbar' }, h('h1', {}, 'Voice Reader'), h('button', { class: 'icon-btn', 'aria-label': 'Settings', onclick: () => openSettings() }, icon(I.gear))),
+    h(
+      'main',
+      { class: 'library' },
+      h('section', { class: 'hero' }, h('h2', {}, 'Listen to any PDF.'), h('p', {}, 'Natural voice, smart cleanup, works offline. Everything stays on your phone.')),
+      h('button', { class: 'open-btn', onclick: () => input.click() }, icon(I.file), 'Open a PDF'),
+      input,
+      docs.length ? h('p', { class: 'section-label' }, 'Your documents') : null,
+      list,
+      h(
+        'div',
+        { class: 'features' },
+        feature('Skips the clutter', 'Page numbers, headers, citations and references.'),
+        feature('Reads like a person', 'Columns in order, units and links said properly.'),
+        feature('Key points mode', 'Hear just the important sentences.'),
+        feature('Ask the document', 'Find and hear where it answers your question.'),
+      ),
+    ),
+  );
+}
+const feature = (t: string, d: string) => h('div', { class: 'feature' }, h('b', {}, t), h('span', {}, d));
+
+async function openFile(file: File) {
+  const overlay = h('div', { class: 'overlay' }, h('div', { class: 'box' }, h('div', {}, 'Reading your PDF…'), h('div', { class: 'bar' }, h('i', { style: 'width:0%' }))));
+  document.body.append(overlay);
+  try {
+    const data = await file.arrayBuffer();
+    const { doc } = await extractDocument(data, file.name, {
+      workerSrc: pdfWorkerUrl,
+      onProgress: (n, total) => {
+        overlay.querySelector('.box > div')!.textContent = `Reading page ${n} of ${total}…`;
+        (overlay.querySelector('.bar > i') as HTMLElement).style.width = `${Math.round((n / total) * 100)}%`;
+      },
+    });
+    if (!doc.blocks.length) {
+      toast(doc.scannedPages.length ? 'This PDF is scanned images with no text layer. Text recognition is coming in the next update.' : 'No readable text found in this PDF.');
+      return;
+    }
+    await saveDoc(doc);
+    // Ask the browser not to clear our storage under pressure (keeps the library and voice cache).
+    navigator.storage?.persist?.().catch(() => {});
+    await openReader(doc);
+  } catch (e) {
+    toast(`Could not open this PDF: ${(e as Error).message}`);
+  } finally {
+    overlay.remove();
+  }
+}
+
+async function openSaved(id: string) {
+  const doc = await loadDoc(id);
+  if (doc) openReader(doc);
+}
+
+// ---------------- reader ----------------
+
+async function openReader(doc: ReaderDoc) {
+  const sentences = buildSentences(doc.blocks, settings.reading);
+  cur = {
+    doc,
+    sentences,
+    index: new DocIndex(sentences, doc.blocks),
+    keep: keyPoints(sentences, doc.blocks),
+    spans: new Map(),
+    tableEls: new Map(),
+  };
+  const content = renderDocument(cur);
+  ui = buildPlayerBar();
+  app.replaceChildren(
+    h(
+      'header',
+      { class: 'topbar' },
+      h('button', { class: 'icon-btn', 'aria-label': 'Back to library', onclick: () => showLibrary() }, icon(I.back)),
+      h('h1', {}, doc.title),
+      doc.chapters.length ? h('button', { class: 'icon-btn', 'aria-label': 'Chapters', onclick: () => openChapters() }, icon(I.list)) : null,
+      h('button', { class: 'icon-btn', 'aria-label': 'Settings', onclick: () => openSettings() }, icon(I.gear)),
+    ),
+    content,
+    ui.el,
+  );
+  window.scrollTo(0, 0);
+  player.docId = doc.id;
+  player.title = doc.title;
+  player.totalSentences = sentences.length;
+  const progress = await getProgress(doc.id);
+  loadPlaylist(progress?.sentence ?? 0);
+  ui.setPlan(player.currentPlan);
+  if (progress?.sentence) {
+    highlight(player.items[player.pos], true);
+    toast('Picking up where you left off.');
+  }
+}
+
+function loadPlaylist(startSentence: number) {
+  if (!cur) return;
+  const c = cur;
+  const items = c.sentences
+    .filter((s) => !settings.keyPoints || c.keep.has(s.id))
+    .map((s) => ({ speech: s.speech, pauseMs: settings.keyPoints ? Math.max(s.pauseAfterMs, 450) : s.pauseAfterMs, sentence: s.id }));
+  player.setItems(items, startSentence);
+  for (const [id, els] of c.spans) els.forEach((el) => el.classList.toggle('dim', settings.keyPoints && !c.keep.has(id)));
+  ui?.setTotal(player.items.length);
+  ui?.setPos(player.pos);
+}
+
+function renderDocument(c: Current): HTMLElement {
+  const root = h('main', { class: 'reader' });
+  if (c.doc.scannedPages.length) {
+    root.append(
+      h('div', { class: 'scan-note' }, `${c.doc.scannedPages.length === 1 ? 'Page' : 'Pages'} ${c.doc.scannedPages.slice(0, 6).join(', ')}${c.doc.scannedPages.length > 6 ? '…' : ''} look scanned (images without text), so they are skipped for now.`),
+    );
+  }
+  const byBlock = new Map<number, Sentence[]>();
+  for (const s of c.sentences) byBlock.set(s.blockIndex, [...(byBlock.get(s.blockIndex) ?? []), s]);
+
+  let lastPage = 0;
+  let skipGroup: { el: HTMLButtonElement; blocks: number[] } | null = null;
+  c.doc.blocks.forEach((b, bi) => {
+    if (b.page !== lastPage && c.doc.pageCount > 1) {
+      root.append(h('div', { class: 'page-mark' }, `Page ${b.page}`));
+      lastPage = b.page;
+    }
+    if (b.skippable && settings.reading.skipReferences) {
+      if (!skipGroup) {
+        const blocks: number[] = [];
+        const el = h('button', { class: 'skipped', onclick: () => listenToBlocks(blocks) }, `Skipped while reading: “${b.text.slice(0, 60)}”. Tap to listen to it.`);
+        skipGroup = { el, blocks };
+        root.append(el);
+      }
+      skipGroup.blocks.push(bi);
+      return;
+    }
+    skipGroup = null;
+    const sents = byBlock.get(bi) ?? [];
+    if (b.kind === 'table' && b.rows) {
+      const [head, ...body] = b.rows;
+      const wrap = h(
+        'div',
+        { class: 'table-wrap', role: 'button', tabindex: 0, 'aria-label': 'Table. Tap to hear every row.', onclick: () => listenToTable(bi) },
+        h('table', {}, h('thead', {}, h('tr', {}, ...head.map((x) => h('th', {}, x)))), h('tbody', {}, ...body.map((r) => h('tr', {}, ...r.map((x) => h('td', {}, x)))))),
+        h('div', { class: 'table-hint' }, 'Tap to hear every row'),
+      );
+      c.tableEls.set(bi, wrap);
+      for (const s of sents) c.spans.set(s.id, [wrap]);
+      root.append(wrap);
+      return;
+    }
+    const tag = b.kind === 'heading' ? (`h${Math.min(4, (b.level ?? 1) + 1)}` as 'h2') : 'p';
+    const el = h(tag, { class: b.kind === 'list' ? 'li' : b.kind === 'caption' ? 'caption' : '' });
+    let lastSpan: HTMLElement | null = null;
+    for (const s of sents) {
+      if (!s.display) {
+        if (lastSpan) c.spans.set(s.id, [lastSpan]); // continuation chunk of a long sentence
+        continue;
+      }
+      const span = h('span', { class: 's', 'data-s': s.id, onclick: () => tapSentence(s.id) }, s.display);
+      if (el.childNodes.length) el.append(' ');
+      el.append(span);
+      c.spans.set(s.id, [span]);
+      lastSpan = span;
+    }
+    if (!sents.length) el.textContent = b.text;
+    root.append(el);
+  });
+  return root;
+}
+
+function tapSentence(id: number) {
+  player.seekToSentence(id);
+  if (player.state !== 'playing' && player.state !== 'buffering') player.play();
+}
+
+function listenToTable(bi: number) {
+  const b = cur?.doc.blocks[bi];
+  if (!b?.rows) return;
+  player.interject(tableSpeech(b.rows, 'full').map((s) => ({ speech: s, pauseMs: 300 })));
+}
+
+function listenToBlocks(blocks: number[]) {
+  if (!cur) return;
+  const sents = buildSentences(
+    blocks.map((i) => ({ ...cur!.doc.blocks[i], skippable: false })),
+    settings.reading,
+  );
+  player.interject(sents.map((s) => ({ speech: s.speech, pauseMs: s.pauseAfterMs })));
+}
+
+function highlight(item: PlayItem | undefined, scroll = false) {
+  lit.forEach((el) => el.classList.remove('on'));
+  lit = [];
+  if (!cur || item?.sentence === undefined) return;
+  lit = cur.spans.get(item.sentence) ?? [];
+  lit.forEach((el) => el.classList.add('on'));
+  const el = lit[0];
+  if (!el) return;
+  // Follow along, but never fight the listener's own scrolling.
+  if (scroll || Date.now() - lastUserScroll > 5000) {
+    const r = el.getBoundingClientRect();
+    const playerTop = window.innerHeight - (ui?.el.offsetHeight ?? 150);
+    if (r.top < 70 || r.bottom > playerTop - 20) el.scrollIntoView({ block: 'center', behavior: scroll ? 'auto' : 'smooth' });
+  }
+}
+
+// ---------------- player bar ----------------
+
+const SPEEDS = [0.8, 1, 1.15, 1.3, 1.5, 1.75, 2];
+
+function buildPlayerBar() {
+  const slider = h('input', { type: 'range', min: 0, max: 0, value: 0, 'aria-label': 'Position' }) as HTMLInputElement;
+  const posLabel = h('span', {}, '');
+  const leftLabel = h('span', {}, '');
+  const playBtn = h('button', { class: 'play', 'aria-label': 'Play', onclick: () => player.toggle() }, icon(I.play));
+  const speedBtn = h('button', { class: 'chip', 'aria-label': 'Speed', onclick: () => cycleSpeed() }, `${settings.rate}×`);
+  const keyBtn = h('button', { class: `chip${settings.keyPoints ? ' on' : ''}`, 'aria-pressed': String(settings.keyPoints), onclick: () => toggleKeyPoints() }, icon(I.spark), 'Key');
+  const status = h('div', { class: 'status', 'aria-live': 'polite' }, '');
+  let planText = '';
+  let state: PlayerState = 'idle';
+
+  slider.addEventListener('input', () => (posLabel.textContent = `${+slider.value + 1} / ${player.items.length}`));
+  slider.addEventListener('change', () => player.seek(+slider.value));
+
+  const el = h(
+    'div',
+    { class: 'player' },
+    h(
+      'div',
+      { class: 'player-inner' },
+      h('div', { class: 'progress' }, posLabel, slider, leftLabel),
+      h(
+        'div',
+        { class: 'controls' },
+        speedBtn,
+        h(
+          'div',
+          { class: 'main' },
+          h('button', { class: 'icon-btn', 'aria-label': 'Previous sentence', onclick: () => player.skip(-1) }, icon(I.prev)),
+          playBtn,
+          h('button', { class: 'icon-btn', 'aria-label': 'Next sentence', onclick: () => player.skip(1) }, icon(I.next)),
+        ),
+        h('div', { style: 'display:flex;gap:6px' }, keyBtn, h('button', { class: 'chip', 'aria-label': 'Ask the document', onclick: () => openAsk() }, icon(I.ask))),
+      ),
+      status,
+    ),
+  );
+
+  function remaining() {
+    let sec = 0;
+    for (let i = player.pos; i < player.items.length; i++) sec += estimateSeconds(player.items[i].speech) + player.items[i].pauseMs / 1000;
+    sec /= player.rate;
+    return sec < 90 ? `${Math.max(1, Math.round(sec))} s left` : `${Math.round(sec / 60)} min left`;
+  }
+  function renderStatus() {
+    status.textContent =
+      state === 'loading' ? 'Starting the natural voice…' : state === 'buffering' ? 'Preparing audio…' : planText;
+  }
+
+  return {
+    el,
+    setState(s: PlayerState) {
+      state = s;
+      const active = s === 'playing' || s === 'buffering' || s === 'loading';
+      const waiting = s === 'loading' || s === 'buffering';
+      const ic = icon(waiting ? I.loader : active ? I.pause : I.play);
+      if (waiting) ic.classList.add('spin');
+      playBtn.replaceChildren(ic);
+      playBtn.setAttribute('aria-label', active ? 'Pause' : 'Play');
+      renderStatus();
+    },
+    setPos(pos: number) {
+      slider.value = String(pos);
+      posLabel.textContent = `${Math.min(pos + 1, player.items.length)} / ${player.items.length}`;
+      leftLabel.textContent = remaining();
+    },
+    setTotal(n: number) {
+      slider.max = String(Math.max(0, n - 1));
+    },
+    setPlan(p: VoicePlan) {
+      planText = p.engine === 'natural' ? 'Natural voice' + (settings.keyPoints ? ' · Key points' : '') : 'Phone voice (battery saver)' + (settings.keyPoints ? ' · Key points' : '');
+      renderStatus();
+    },
+    setSpeed(r: number) {
+      speedBtn.textContent = `${r}×`;
+      leftLabel.textContent = remaining();
+    },
+    setKey(on: boolean) {
+      keyBtn.classList.toggle('on', on);
+      keyBtn.setAttribute('aria-pressed', String(on));
+    },
+  };
+}
+
+function cycleSpeed() {
+  const i = SPEEDS.indexOf(settings.rate);
+  settings.rate = SPEEDS[(i + 1) % SPEEDS.length];
+  saveSettings();
+  player.setRate(settings.rate);
+  ui?.setSpeed(settings.rate);
+}
+
+function toggleKeyPoints() {
+  settings.keyPoints = !settings.keyPoints;
+  saveSettings();
+  const at = player.items[player.pos]?.sentence ?? 0;
+  loadPlaylist(at);
+  ui?.setKey(settings.keyPoints);
+  ui?.setPlan(player.currentPlan);
+  toast(settings.keyPoints ? `Key points: about ${Math.round((player.items.length / Math.max(1, cur?.sentences.length ?? 1)) * 100)}% of the document.` : 'Reading everything.');
+}
+
+// ---------------- sheets ----------------
+
+function sheet(title: string, body: HTMLElement): () => void {
+  toastEl?.classList.remove('show');
+  const scrim = h('div', { class: 'scrim' });
+  const panel = h('div', { class: 'sheet', role: 'dialog', 'aria-label': title }, h('div', { class: 'grab' }), h('div', { class: 'sheet-inner' }, h('h3', {}, title), body));
+  const close = () => {
+    scrim.classList.remove('show');
+    panel.classList.remove('show');
+    setTimeout(() => (scrim.remove(), panel.remove()), 260);
+  };
+  scrim.addEventListener('click', close);
+  document.body.append(scrim, panel);
+  requestAnimationFrame(() => (scrim.classList.add('show'), panel.classList.add('show')));
+  return close;
+}
+
+function openChapters() {
+  if (!cur) return;
+  const c = cur;
+  const nowSentence = player.items[player.pos]?.sentence ?? 0;
+  const nowBlock = c.sentences[nowSentence]?.blockIndex ?? 0;
+  let currentIdx = -1;
+  c.doc.chapters.forEach((ch, i) => ch.blockIndex <= nowBlock && (currentIdx = i));
+  const close = sheet(
+    'Chapters',
+    h(
+      'div',
+      {},
+      ...c.doc.chapters.map((ch, i) =>
+        h(
+          'button',
+          {
+            class: `chapter${ch.level > 1 ? ' sub' : ''}${i === currentIdx ? ' current' : ''}`,
+            onclick: () => {
+              const s = c.sentences.find((x) => x.blockIndex >= ch.blockIndex);
+              close();
+              if (s) {
+                player.seekToSentence(s.id);
+                highlight(player.items[player.pos], true);
+              }
+            },
+          },
+          ch.title,
+        ),
+      ),
+    ),
+  );
+}
+
+const SUMMARY_Q = /\b(summar|main (point|idea)|key (point|idea)|overview|tl;?dr|gist|what is (this|it) about)/i;
+
+function openAsk() {
+  if (!cur) return;
+  const c = cur;
+  const input = h('input', { type: 'text', placeholder: 'Ask about this document…', enterkeyhint: 'search', 'aria-label': 'Question' }) as HTMLInputElement;
+  const results = h('div', {}, h('p', { class: 'hint' }, 'Try “what are the results?” or “summarize this”. Answers come from the document itself, found instantly on your phone.'));
+  const run = () => {
+    const q = input.value.trim();
+    if (!q) return;
+    results.replaceChildren();
+    if (SUMMARY_Q.test(q)) {
+      const top = c.sentences.filter((s) => c.keep.has(s.id) && c.doc.blocks[s.blockIndex].kind !== 'heading').slice(0, 8);
+      results.append(
+        h(
+          'div',
+          { class: 'answer' },
+          h('div', {}, top.map((s) => s.display).join(' ')),
+          h(
+            'div',
+            { class: 'actions' },
+            h('button', { class: 'btn primary', onclick: () => (close(), player.interject([{ speech: 'Here is a quick summary.', pauseMs: 300 }, ...top.map((s) => ({ speech: s.speech, pauseMs: 350 }))])) }, 'Listen'),
+            h('button', { class: 'btn', onclick: () => (close(), settings.keyPoints || toggleKeyPoints()) }, 'Key points mode'),
+          ),
+        ),
+      );
+      return;
+    }
+    const hits = c.index.search(q, 3);
+    if (!hits.length) {
+      results.append(h('p', { class: 'hint' }, 'I couldn’t find that in this document. Try different words.'));
+      return;
+    }
+    for (const hit of hits) {
+      const page = c.doc.blocks[c.sentences[hit.start].blockIndex].page;
+      const table = hit.blocks.find((b) => c.doc.blocks[b].kind === 'table');
+      results.append(
+        h(
+          'div',
+          { class: 'answer' },
+          h('div', { class: 'hint' }, `Page ${page}`),
+          h('div', {}, hit.text),
+          h(
+            'div',
+            { class: 'actions' },
+            h(
+              'button',
+              {
+                class: 'btn primary',
+                onclick: () => {
+                  close();
+                  const speech = c.sentences.slice(hit.start, hit.end + 1).map((s) => ({ speech: s.speech, pauseMs: s.pauseAfterMs }));
+                  const rows = table !== undefined ? tableSpeech(c.doc.blocks[table].rows!, 'full').slice(1).map((s) => ({ speech: s, pauseMs: 300 })) : [];
+                  player.interject([{ speech: `On page ${page}, the document says:`, pauseMs: 250 }, ...speech, ...rows]);
+                },
+              },
+              'Listen',
+            ),
+            h('button', { class: 'btn', onclick: () => (close(), player.seekToSentence(hit.start), highlight(player.items[player.pos], true)) }, 'Go there'),
+          ),
+        ),
+      );
+    }
+  };
+  input.addEventListener('keydown', (e) => e.key === 'Enter' && run());
+
+  // Voice questions where the browser supports it (Safari and Chrome do).
+  const SR = (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike; webkitSpeechRecognition?: new () => SpeechRecognitionLike }).SpeechRecognition ??
+    (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike }).webkitSpeechRecognition;
+  const mic = SR
+    ? h('button', {
+        class: 'chip',
+        'aria-label': 'Ask by voice',
+        onclick: () => {
+          const rec = new SR();
+          rec.lang = 'en-US';
+          rec.interimResults = false;
+          player.pause();
+          mic!.classList.add('on');
+          rec.onresult = (e) => {
+            input.value = e.results[0][0].transcript;
+            run();
+          };
+          rec.onend = () => mic!.classList.remove('on');
+          rec.onerror = () => mic!.classList.remove('on');
+          rec.start();
+        },
+      }, icon(I.mic))
+    : null;
+
+  const close = sheet('Ask the document', h('div', {}, h('div', { class: 'ask-box' }, input, mic, h('button', { class: 'chip on', onclick: run }, 'Ask')), results));
+  setTimeout(() => input.focus(), 300);
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  onresult: (e: { results: { 0: { 0: { transcript: string } } } }) => void;
+  onend: () => void;
+  onerror: () => void;
+  start(): void;
+}
+
+async function openSettings() {
+  await voicesReady();
+  const sel = (opts: [string, string][], value: string, onchange: (v: string) => void) => {
+    const s = h('select', {}, ...opts.map(([v, l]) => h('option', { value: v, selected: v === value }, l))) as HTMLSelectElement;
+    s.addEventListener('change', () => onchange(s.value));
+    return s;
+  };
+  const toggle = (checked: boolean, onchange: (v: boolean) => void) => {
+    const t = h('input', { type: 'checkbox', class: 'switch', checked }) as HTMLInputElement;
+    t.addEventListener('change', () => onchange(t.checked));
+    return t;
+  };
+  const row = (label: string, hint: string, control: HTMLElement) => h('div', { class: 'row' }, h('label', {}, label, hint ? h('small', {}, hint) : null), control);
+  const rebuild = () => {
+    if (!cur) return;
+    const at = player.items[player.pos]?.sentence ?? 0;
+    openReader(cur.doc).then(() => (player.seekToSentence(at), highlight(player.items[player.pos], true)));
+  };
+
+  const planNote = h('small', {}, player.currentPlan.reason);
+  const bytes = await audioBytes().catch(() => 0);
+  const storage = h('small', {}, `${(bytes / 1048576).toFixed(0)} MB of saved audio (replays cost no battery).`);
+  const sysVoices = systemVoices();
+
+  sheet(
+    'Settings',
+    h(
+      'div',
+      {},
+      row(
+        'Voice and battery',
+        '',
+        sel(
+          [
+            ['auto', 'Auto (recommended)'],
+            ['quality', 'Best quality'],
+            ['balanced', 'Balanced'],
+            ['saver', 'Battery saver'],
+          ],
+          settings.power,
+          (v) => {
+            settings.power = v as PowerMode;
+            saveSettings();
+            player.setMode(settings.power);
+            planNote.textContent = player.currentPlan.reason;
+          },
+        ),
+      ),
+      h('div', { class: 'row' }, planNote),
+      row(
+        'Natural voice',
+        'Downloads once, then works offline.',
+        sel(NATURAL_VOICES.map((v) => [v.id, v.label]), settings.voiceId, (v) => {
+          settings.voiceId = v;
+          saveSettings();
+          player.setVoice(v);
+        }),
+      ),
+      sysVoices.length
+        ? row(
+            'Phone voice',
+            'Used in battery saver. On iPhone, add better voices in Settings › Accessibility › Spoken Content › Voices.',
+            sel([['', 'Best available'], ...sysVoices.slice(0, 30).map((v) => [v.name, `${v.name} (${v.lang})`] as [string, string])], settings.systemVoice, (v) => {
+              settings.systemVoice = v;
+              system.voiceName = v;
+              saveSettings();
+            }),
+          )
+        : null,
+      h('div', { class: 'row' }, h('button', { class: 'btn', onclick: () => player.interject([{ speech: toSpeech('Hello! This is how I sound. I can read your documents aloud, e.g. reports, papers and books.'), pauseMs: 200 }]) }, 'Preview voice')),
+      row('Skip citations', 'Leaves out [12] and (Smith et al., 2020).', toggle(settings.reading.skipCitations, (v) => ((settings.reading.skipCitations = v), saveSettings(), rebuild()))),
+      row('Skip references', 'Skips reference lists and acknowledgements.', toggle(settings.reading.skipReferences, (v) => ((settings.reading.skipReferences = v), saveSettings(), rebuild()))),
+      row(
+        'Tables',
+        '',
+        sel(
+          [
+            ['summary', 'Describe briefly'],
+            ['full', 'Read every row'],
+          ],
+          settings.reading.tables,
+          (v) => ((settings.reading.tables = v as ReadingOptions['tables']), saveSettings(), rebuild()),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'row' },
+        h('label', {}, 'Storage', storage),
+        h('button', { class: 'btn danger', onclick: async () => (await clearAudio(), (storage.textContent = '0 MB of saved audio.')) }, 'Clear audio'),
+      ),
+      h('p', { class: 'hint' }, `Private by design: your PDFs never leave this phone. Graphics acceleration: ${device.webgpu ? 'available' : 'not available'}.`),
+    ),
+  );
+}
+
+// ---------------- feedback ----------------
+
+let toastEl: HTMLElement | null = null;
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+function toast(msg: string) {
+  toastEl ??= document.body.appendChild(h('div', { class: 'toast', role: 'status' }));
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl?.classList.remove('show'), 3800);
+}
+
+let overlayEl: HTMLElement | null = null;
+function modelOverlay(loaded: number, total: number) {
+  if (total < 5e6 || loaded >= total) {
+    overlayEl?.remove();
+    overlayEl = null;
+    return;
+  }
+  if (!overlayEl) {
+    overlayEl = h(
+      'div',
+      { class: 'overlay' },
+      h(
+        'div',
+        { class: 'box' },
+        h('div', { class: 'msg' }, ''),
+        h('div', { class: 'bar' }, h('i', { style: 'width:0%' })),
+        h('p', { class: 'hint' }, 'One-time download. After this the voice works offline.'),
+        h('button', { class: 'btn', onclick: () => (settings.power = 'saver', saveSettings(), player.setMode('saver'), modelOverlay(1, 1)) }, 'Use the phone voice instead'),
+      ),
+    );
+    document.body.append(overlayEl);
+  }
+  overlayEl.querySelector('.msg')!.textContent = `Downloading the natural voice: ${Math.round((loaded / total) * 100)}% of ${Math.round(total / 1048576)} MB`;
+  (overlayEl.querySelector('.bar > i') as HTMLElement).style.width = `${(loaded / total) * 100}%`;
+}
+
+showLibrary();
