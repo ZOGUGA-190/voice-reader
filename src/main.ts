@@ -1,6 +1,6 @@
 import './ui/styles.css';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
-import { extractDocument } from './pdf/extract';
+import { extractDocument, type PdfPage } from './pdf/extract';
 import { Player, type PlayItem, type PlayerState } from './player/player';
 import { estimateSeconds } from './player/buffer';
 import { detectDevice, watchBattery, type PowerMode, type VoicePlan } from './power/power';
@@ -164,15 +164,20 @@ async function openFile(file: File) {
   document.body.append(overlay);
   try {
     const data = await file.arrayBuffer();
+    const say = (msg: string, frac: number) => {
+      overlay.querySelector('.box > div')!.textContent = msg;
+      (overlay.querySelector('.bar > i') as HTMLElement).style.width = `${Math.round(frac * 100)}%`;
+    };
+    let usedOcr = false;
     const { doc } = await extractDocument(data, file.name, {
       workerSrc: pdfWorkerUrl,
-      onProgress: (n, total) => {
-        overlay.querySelector('.box > div')!.textContent = `Reading page ${n} of ${total}…`;
-        (overlay.querySelector('.bar > i') as HTMLElement).style.width = `${Math.round((n / total) * 100)}%`;
-      },
+      onProgress: (n, total) => say(`Reading page ${n} of ${total}…`, n / total),
+      ocrPage: (page, h) => ((usedOcr = true), recognizePage(page, h)),
+      onOcrProgress: (n, total) => say(`Recognizing text on scanned page ${Math.min(n + 1, total)} of ${total}… (one time only)`, n / total),
     });
+    if (usedOcr) import('./pdf/ocr').then((m) => m.stopOcr()); // free the OCR engine right away
     if (!doc.blocks.length) {
-      toast(doc.scannedPages.length ? 'This PDF is scanned images with no text layer. Text recognition is coming in the next update.' : 'No readable text found in this PDF.');
+      toast('No readable text found in this PDF.');
       return;
     }
     await saveDoc(doc);
@@ -183,6 +188,24 @@ async function openFile(file: File) {
     toast(`Could not open this PDF: ${(e as Error).message}`);
   } finally {
     overlay.remove();
+  }
+}
+
+/** Renders a scanned page to a canvas and reads its text on the phone (lazy-loads OCR). */
+async function recognizePage(page: PdfPage, pageHeight: number) {
+  const { ocrCanvas } = await import('./pdf/ocr');
+  const base = page.getViewport({ scale: 1 });
+  // ~2000 px on the long side: sharp enough for OCR, small enough for phone memory.
+  const scale = Math.min(3, 2000 / Math.max(base.width, base.height));
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(viewport.width);
+  canvas.height = Math.round(viewport.height);
+  await page.render({ canvas, viewport }).promise;
+  try {
+    return await ocrCanvas(canvas, scale, pageHeight);
+  } finally {
+    canvas.width = canvas.height = 0; // release the bitmap memory now
   }
 }
 
@@ -244,9 +267,12 @@ function loadPlaylist(startSentence: number) {
 
 function renderDocument(c: Current): HTMLElement {
   const root = h('main', { class: 'reader' });
+  if (c.doc.ocrPages?.length) {
+    root.append(h('div', { class: 'scan-note' }, `Text on ${c.doc.ocrPages.length} scanned ${c.doc.ocrPages.length === 1 ? 'page was' : 'pages was'} recognized on your phone. A few words may be off.`));
+  }
   if (c.doc.scannedPages.length) {
     root.append(
-      h('div', { class: 'scan-note' }, `${c.doc.scannedPages.length === 1 ? 'Page' : 'Pages'} ${c.doc.scannedPages.slice(0, 6).join(', ')}${c.doc.scannedPages.length > 6 ? '…' : ''} look scanned (images without text), so they are skipped for now.`),
+      h('div', { class: 'scan-note' }, `${c.doc.scannedPages.length === 1 ? 'Page' : 'Pages'} ${c.doc.scannedPages.slice(0, 6).join(', ')}${c.doc.scannedPages.length > 6 ? '…' : ''} have no readable text, so they are skipped.`),
     );
   }
   const byBlock = new Map<number, Sentence[]>();

@@ -133,6 +133,22 @@ try {
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: `${shots}/7-dark.png` });
 
+  // Scanned PDF: text is recognized on the device, then cleaned like any other page.
+  step('Scanned PDF is recognized with OCR.');
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.getByRole('button', { name: 'Back to library' }).click();
+  await page.setInputFiles('input[type=file]', `${root}/tests/fixtures/scanned-text.pdf`);
+  await page.locator('.reader h2, .reader h3').first().waitFor({ timeout: 60000 });
+  const scanText = await page.locator('.reader p, .reader h2, .reader h3').allInnerTexts();
+  const joined = scanText.join(' | ');
+  console.log('  OCR text:', joined);
+  if (!/quarterly budget was approved/i.test(joined)) fail('OCR missed body text');
+  if (!/Scanned Memo/.test(joined) || !/Next Steps/.test(joined)) fail('OCR headings missing');
+  if (/ACME Internal Memo/i.test(joined)) fail('OCR running header not removed');
+  if (/\bPage \d\b/.test(joined)) fail('OCR page numbers not removed');
+  if (!(await page.locator('.scan-note').innerText()).includes('recognized')) fail('OCR note missing');
+  await page.screenshot({ path: `${shots}/8-ocr.png` });
+
   const real = errors.filter((e) => !/favicon|ERR_|net::/.test(e));
   if (real.length) fail('page errors: ' + real.join(' | '));
   console.log(process.exitCode ? 'E2E FAILED' : 'E2E OK', `(${synth.length} sentences synthesized during first listen)`);

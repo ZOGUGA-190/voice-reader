@@ -1,8 +1,9 @@
-import type { RawPage, ReaderDoc } from '../types';
+import type { RawItem, RawPage, ReaderDoc } from '../types';
 import { buildBlocks } from '../text/layout';
 import { buildChapters } from '../text/segment';
 
 type PdfJs = typeof import('pdfjs-dist/legacy/build/pdf.mjs');
+export type PdfPage = Awaited<ReturnType<Awaited<ReturnType<PdfJs['getDocument']>['promise']>['getPage']>>;
 let pdfjsPromise: Promise<PdfJs> | null = null;
 
 /** pdf.js is loaded only when the first PDF is opened (keeps app start-up light). */
@@ -28,7 +29,13 @@ interface OutlineNode {
 export async function extractDocument(
   data: ArrayBuffer,
   fileName: string,
-  opts: { workerSrc?: string; onProgress?: (done: number, total: number) => void } = {},
+  opts: {
+    workerSrc?: string;
+    onProgress?: (done: number, total: number) => void;
+    /** Recognizes text on a scanned page (returns PDF-space items). Omit to skip OCR. */
+    ocrPage?: (page: PdfPage, pageHeight: number) => Promise<RawItem[]>;
+    onOcrProgress?: (done: number, total: number) => void;
+  } = {},
 ): Promise<{ doc: ReaderDoc; pages: RawPage[] }> {
   const id = await hashBytes(data);
   const pdfjs = await loadPdfJs(opts.workerSrc);
@@ -55,6 +62,21 @@ export async function extractDocument(
     pages.push({ page: n, width: vp.width, height: vp.height, items });
     page.cleanup();
     opts.onProgress?.(n, pdf.numPages);
+  }
+
+  const ocrPages: number[] = [];
+  if (opts.ocrPage && scannedPages.length) {
+    for (const [i, n] of [...scannedPages].entries()) {
+      opts.onOcrProgress?.(i, scannedPages.length);
+      const page = await pdf.getPage(n);
+      const items = await opts.ocrPage(page, pages[n - 1].height);
+      page.cleanup();
+      if (items.length) {
+        pages[n - 1].items = items;
+        ocrPages.push(n);
+      }
+    }
+    opts.onOcrProgress?.(scannedPages.length, scannedPages.length);
   }
 
   const outline: { title: string; page: number; level: number }[] = [];
@@ -97,7 +119,8 @@ export async function extractDocument(
       pageCount: pages.length,
       blocks,
       chapters: buildChapters(blocks, outline),
-      scannedPages,
+      scannedPages: scannedPages.filter((n) => !ocrPages.includes(n)),
+      ocrPages,
     },
     pages,
   };

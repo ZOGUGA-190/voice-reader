@@ -104,7 +104,44 @@ def blank_scanned():
     c.save()
 
 
+def scanned_text():
+    """Two pages of text baked into images (no text layer), like a phone scan."""
+    from PIL import Image, ImageDraw, ImageFont
+    from reportlab.lib.utils import ImageReader
+
+    def font(size, bold=False):
+        for name in (["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf"] if bold else ["DejaVuSans.ttf", "LiberationSans-Regular.ttf"]):
+            for d in ("/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/truetype/liberation/"):
+                try:
+                    return ImageFont.truetype(d + name, size)
+                except OSError:
+                    pass
+        return ImageFont.load_default()
+
+    pages = [
+        ("Scanned Memo", ["The quarterly budget was approved on Monday.", "Every team must submit travel plans by Friday.",
+                          "Questions about the new policy go to the office manager."]),
+        ("Next Steps", ["We will review spending again in three months.", "Thank you for keeping costs under control."]),
+    ]
+    c = canvas.Canvas(str(OUT / "scanned-text.pdf"), pagesize=A4)
+    dpi = 2.5  # pixels per point
+    for i, (title, lines) in enumerate(pages, 1):
+        img = Image.new("L", (int(W * dpi), int(H * dpi)), 255)
+        d = ImageDraw.Draw(img)
+        d.text((50 * dpi, 30 * dpi), "ACME Internal Memo", font=font(int(9 * dpi)), fill=0)
+        d.text((W * dpi / 2 - 20 * dpi, (H - 40) * dpi), f"Page {i}", font=font(int(9 * dpi)), fill=0)
+        d.text((50 * dpi, 90 * dpi), title, font=font(int(22 * dpi), bold=True), fill=0)
+        y = 140
+        for ln in lines:
+            d.text((50 * dpi, y * dpi), ln, font=font(int(12 * dpi)), fill=0)
+            y += 18
+        c.drawImage(ImageReader(img), 0, 0, W, H)
+        c.showPage()
+    c.save()
+
+
 if __name__ == "__main__":
     two_column_paper()
     blank_scanned()
+    scanned_text()
     print("fixtures written to", OUT)

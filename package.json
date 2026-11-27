@@ -5,15 +5,18 @@
   "type": "module",
   "description": "Free, on-device PDF reader that reads documents aloud in a natural voice.",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "dev": "node scripts/copy-ocr.mjs && vite",
+    "build": "node scripts/copy-ocr.mjs && tsc --noEmit && vite build",
     "preview": "vite preview --host",
     "test": "vitest run",
+    "e2e": "node tests/e2e/smoke.mjs",
     "fixtures": "python3 scripts/make_fixtures.py"
   },
   "dependencies": {
+    "@tesseract.js-data/eng": "1.0.0",
     "kokoro-js": "1.2.1",
-    "pdfjs-dist": "6.5.438"
+    "pdfjs-dist": "6.5.438",
+    "tesseract.js": "7.0.0"
   },
   "devDependencies": {
     "typescript": "5.9.3",

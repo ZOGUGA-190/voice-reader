@@ -53,8 +53,10 @@ export interface ReaderDoc {
   pageCount: number;
   blocks: Block[];
   chapters: Chapter[];
-  /** Pages that had no text layer (probably scanned images). */
+  /** Pages with no text layer that could not be recognized (left out of reading). */
   scannedPages: number[];
+  /** Scanned pages whose text was recognized on the phone (OCR). */
+  ocrPages?: number[];
 }
 
 export interface ReadingOptions {
