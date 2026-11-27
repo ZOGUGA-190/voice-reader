@@ -90,15 +90,14 @@ export class Player {
     if (wasPlaying) this.play();
   }
 
-  /** Inserts extra speech (an answer, table rows) right now; reading continues afterwards. */
+  /** Inserts extra speech (an answer, table rows, a voice preview) and plays it now; reading continues afterwards. */
   interject(extra: { speech: string; pauseMs: number }[]): void {
-    const wasActive = this.state !== 'idle' || this.items.length > 0;
     this.stopOutput();
     const insertAt = Math.min(this.pos, this.items.length);
     const items = extra.map((e) => ({ ...e, key: this.keyFor(e.speech, e.pauseMs) }));
     this.items.splice(insertAt, 0, ...items);
     this.pos = insertAt;
-    if (wasActive) this.play();
+    this.play(); // always a direct response to a tap
   }
 
   seekToSentence(sentence: number): void {
