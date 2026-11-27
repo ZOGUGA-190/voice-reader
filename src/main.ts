@@ -6,6 +6,7 @@ import { estimateSeconds } from './player/buffer';
 import { detectDevice, watchBattery, type PowerMode, type VoicePlan } from './power/power';
 import { DocIndex } from './smart/ask';
 import { keyPoints } from './smart/keypoints';
+import { SmartBrain } from './smart/llm';
 import { audioBytes, clearAudio, deleteDoc, getProgress, listDocs, loadDoc, saveDoc } from './store/db';
 import { buildSentences, tableSpeech } from './text/segment';
 import { toSpeech } from './text/speakable';
@@ -22,11 +23,13 @@ interface Settings {
   systemVoice: string;
   rate: number;
   keyPoints: boolean;
+  /** Optional on-device language model for written answers and explanations. */
+  smartAnswers: boolean;
   reading: ReadingOptions;
 }
 const SETTINGS_KEY = 'voice-reader:settings';
 function loadSettings(): Settings {
-  const base: Settings = { power: 'auto', voiceId: 'af_heart', systemVoice: '', rate: 1, keyPoints: false, reading: { ...DEFAULT_READING } };
+  const base: Settings = { power: 'auto', voiceId: 'af_heart', systemVoice: '', rate: 1, keyPoints: false, smartAnswers: false, reading: { ...DEFAULT_READING } };
   try {
     const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
     return { ...base, ...saved, reading: { ...base.reading, ...saved.reading } };
@@ -51,6 +54,8 @@ const device = await detectDevice();
 const natural = new NaturalVoice();
 const system = new SystemVoice();
 system.voiceName = settings.systemVoice;
+const brain = new SmartBrain(device);
+brain.onProgress = (l, t) => modelOverlay(l, t, 'brain');
 
 interface Current {
   doc: ReaderDoc;
@@ -72,7 +77,7 @@ const player = new Player(natural, system, audio, device, {
     ui?.setPos(pos);
   },
   notice: (m) => toast(m),
-  modelProgress: (l, t) => modelOverlay(l, t),
+  modelProgress: (l, t) => modelOverlay(l, t, 'voice'),
   plan: (p) => ui?.setPlan(p),
 });
 player.voiceId = settings.voiceId;
@@ -85,6 +90,7 @@ watchBattery((battery) => player.setDevice({ ...device, battery }));
 // (iOS closes memory-heavy background pages; reloading from cache takes a few seconds.)
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && player.state !== 'playing' && player.state !== 'buffering') natural.unload();
+  if (document.hidden) brain.unload();
 });
 window.addEventListener('scroll', () => (lastUserScroll = Date.now()), { passive: true });
 window.addEventListener('touchmove', () => (lastUserScroll = Date.now()), { passive: true });
@@ -477,13 +483,23 @@ function toggleKeyPoints() {
 function sheet(title: string, body: HTMLElement): () => void {
   toastEl?.classList.remove('show');
   const scrim = h('div', { class: 'scrim' });
-  const panel = h('div', { class: 'sheet', role: 'dialog', 'aria-label': title }, h('div', { class: 'grab' }), h('div', { class: 'sheet-inner' }, h('h3', {}, title), body));
+  const closeBtn = h('button', { class: 'btn', 'aria-label': `Close ${title}` }, 'Done');
+  const panel = h(
+    'div',
+    { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    h('div', { class: 'grab' }),
+    h('div', { class: 'sheet-inner' }, h('div', { class: 'sheet-head' }, h('h3', {}, title), closeBtn), body),
+  );
+  const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close();
   const close = () => {
+    document.removeEventListener('keydown', onKey);
     scrim.classList.remove('show');
     panel.classList.remove('show');
     setTimeout(() => (scrim.remove(), panel.remove()), 260);
   };
   scrim.addEventListener('click', close);
+  closeBtn.addEventListener('click', close);
+  document.addEventListener('keydown', onKey);
   document.body.append(scrim, panel);
   requestAnimationFrame(() => (scrim.classList.add('show'), panel.classList.add('show')));
   return close;
@@ -529,12 +545,38 @@ function openAsk() {
   const c = cur;
   const input = h('input', { type: 'text', placeholder: 'Ask about this document…', enterkeyhint: 'search', 'aria-label': 'Question' }) as HTMLInputElement;
   const results = h('div', {}, h('p', { class: 'hint' }, 'Try “what are the results?” or “summarize this”. Answers come from the document itself, found instantly on your phone.'));
+  /** Streams an on-device AI answer into a card; speaks it when done if asked by voice. */
+  const smartCard = (label: string, produce: (onPartial: (t: string) => void) => Promise<string>, speakWhenDone: boolean) => {
+    const body = h('div', {}, brain.loaded ? 'Thinking…' : 'Starting the smart model…');
+    const listen = h('button', { class: 'btn primary', disabled: true }, 'Listen');
+    const card = h('div', { class: 'answer smart' }, h('div', { class: 'hint' }, label), body, h('div', { class: 'actions' }, listen));
+    results.prepend(card);
+    produce((t) => (body.textContent = t))
+      .then((answer) => {
+        body.textContent = answer;
+        const speakIt = () => (close(), player.interject([{ speech: toSpeech(answer), pauseMs: 400 }]));
+        listen.removeAttribute('disabled');
+        listen.addEventListener('click', speakIt);
+        if (speakWhenDone) speakIt();
+      })
+      .catch((e) => {
+        body.textContent = `The smart model could not run here (${(e as Error).message}). Search results below still work.`;
+      });
+  };
+
+  let askedByVoice = false;
   const run = () => {
     const q = input.value.trim();
     if (!q) return;
+    const byVoice = askedByVoice;
+    askedByVoice = false;
     results.replaceChildren();
     if (SUMMARY_Q.test(q)) {
       const top = c.sentences.filter((s) => c.keep.has(s.id) && c.doc.blocks[s.blockIndex].kind !== 'heading').slice(0, 8);
+      if (settings.smartAnswers) {
+        const excerpts = [{ page: 1, text: top.map((s) => s.display).join(' ') }];
+        queueMicrotask(() => smartCard('Smart summary', (p) => brain.answer('Summarize what this document is about.', excerpts, p), byVoice));
+      }
       results.append(
         h(
           'div',
@@ -554,6 +596,11 @@ function openAsk() {
     if (!hits.length) {
       results.append(h('p', { class: 'hint' }, 'I couldn’t find that in this document. Try different words.'));
       return;
+    }
+    if (settings.smartAnswers) {
+      // The model only sees the few passages search found: short prompt, fast answer, little battery.
+      const excerpts = hits.map((hit) => ({ page: c.doc.blocks[c.sentences[hit.start].blockIndex].page, text: hit.text + ' ' + hit.blocks.map((b) => (c.doc.blocks[b].kind === 'table' ? c.doc.blocks[b].text : '')).join(' ') }));
+      queueMicrotask(() => smartCard('Smart answer', (p) => brain.answer(q, excerpts, p), byVoice));
     }
     for (const hit of hits) {
       const page = c.doc.blocks[c.sentences[hit.start].blockIndex].page;
@@ -603,6 +650,7 @@ function openAsk() {
           mic!.classList.add('on');
           rec.onresult = (e) => {
             input.value = e.results[0][0].transcript;
+            askedByVoice = true;
             run();
           };
           rec.onend = () => mic!.classList.remove('on');
@@ -612,7 +660,23 @@ function openAsk() {
       }, icon(I.mic))
     : null;
 
-  const close = sheet('Ask the document', h('div', {}, h('div', { class: 'ask-box' }, input, mic, h('button', { class: 'chip on', onclick: run }, 'Ask')), results));
+  const explainBtn = settings.smartAnswers
+    ? h(
+        'button',
+        {
+          class: 'btn',
+          style: 'margin-top:10px',
+          onclick: () => {
+            const sid = player.items[player.pos]?.sentence ?? 0;
+            const block = c.doc.blocks[c.sentences[sid]?.blockIndex ?? 0];
+            results.replaceChildren();
+            smartCard(`Explaining: “${block.text.slice(0, 50)}…”`, (p) => brain.explain(block.text, p), false);
+          },
+        },
+        'Explain the current part simply',
+      )
+    : null;
+  const close = sheet('Ask the document', h('div', {}, h('div', { class: 'ask-box' }, input, mic, h('button', { class: 'chip on', onclick: run }, 'Ask')), explainBtn, results));
   setTimeout(() => input.focus(), 300);
 }
 
@@ -695,6 +759,15 @@ async function openSettings() {
           )
         : null,
       h('div', { class: 'row' }, h('button', { class: 'btn', onclick: () => player.interject([{ speech: toSpeech('Hello! This is how I sound. I can read your documents aloud, e.g. reports, papers and books.'), pauseMs: 200 }]) }, 'Preview voice')),
+      row(
+        'Smart answers (beta)',
+        'A small AI model on your phone writes answers and explanations in its own words. One-time download of about 0.5 GB; runs only when you ask.',
+        toggle(settings.smartAnswers, (v) => {
+          settings.smartAnswers = v;
+          saveSettings();
+          if (!v) brain.unload();
+        }),
+      ),
       row('Skip citations', 'Leaves out [12] and (Smith et al., 2020).', toggle(settings.reading.skipCitations, (v) => ((settings.reading.skipCitations = v), saveSettings(), rebuild()))),
       row('Skip references', 'Skips reference lists and acknowledgements.', toggle(settings.reading.skipReferences, (v) => ((settings.reading.skipReferences = v), saveSettings(), rebuild()))),
       row(
@@ -733,7 +806,7 @@ function toast(msg: string) {
 }
 
 let overlayEl: HTMLElement | null = null;
-function modelOverlay(loaded: number, total: number) {
+function modelOverlay(loaded: number, total: number, what: 'voice' | 'brain') {
   if (total < 5e6 || loaded >= total) {
     overlayEl?.remove();
     overlayEl = null;
@@ -749,12 +822,14 @@ function modelOverlay(loaded: number, total: number) {
         h('div', { class: 'msg' }, ''),
         h('div', { class: 'bar' }, h('i', { style: 'width:0%' })),
         h('p', { class: 'hint' }, 'One-time download. After this the voice works offline.'),
-        h('button', { class: 'btn', onclick: () => (settings.power = 'saver', saveSettings(), player.setMode('saver'), modelOverlay(1, 1)) }, 'Use the phone voice instead'),
+        what === 'voice'
+          ? h('button', { class: 'btn', onclick: () => ((settings.power = 'saver'), saveSettings(), player.setMode('saver'), modelOverlay(1, 1, what)) }, 'Use the phone voice instead')
+          : h('button', { class: 'btn', onclick: () => ((settings.smartAnswers = false), saveSettings(), brain.unload(), modelOverlay(1, 1, what)) }, 'Turn off smart answers'),
       ),
     );
     document.body.append(overlayEl);
   }
-  overlayEl.querySelector('.msg')!.textContent = `Downloading the natural voice: ${Math.round((loaded / total) * 100)}% of ${Math.round(total / 1048576)} MB`;
+  overlayEl.querySelector('.msg')!.textContent = `Downloading the ${what === 'voice' ? 'natural voice' : 'smart model'}: ${Math.round((loaded / total) * 100)}% of ${Math.round(total / 1048576)} MB`;
   (overlayEl.querySelector('.bar > i') as HTMLElement).style.width = `${(loaded / total) * 100}%`;
 }
 

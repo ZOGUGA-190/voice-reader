@@ -29,6 +29,21 @@ try {
     window.__synth = [];
     const Real = window.Worker;
     window.Worker = function (url, opts) {
+      if (String(url).includes('llm')) {
+        // Fake on-device language model: streams a canned answer built from the question's excerpts.
+        const llm = new EventTarget();
+        const send = (data, ms) => setTimeout(() => llm.dispatchEvent(new MessageEvent('message', { data })), ms);
+        llm.postMessage = (m) => {
+          if (m.type === 'load') { send({ type: 'progress', loaded: 1e8, total: 4e8 }, 5); send({ type: 'progress', loaded: 4e8, total: 4e8 }, 20); send({ type: 'ready' }, 40); }
+          if (m.type === 'ask') {
+            window.__llmPrompts = [...(window.__llmPrompts ?? []), m.messages.at(-1).content];
+            send({ type: 'partial', id: m.id, text: 'Battery life' }, 30);
+            send({ type: 'done', id: m.id, text: 'Battery life matters, so the **reader** saves power.' }, 60);
+          }
+        };
+        llm.terminate = () => {};
+        return llm;
+      }
       if (!String(url).includes('kokoro')) return new Real(url, opts);
       const fake = new EventTarget();
       const emit = (data) => setTimeout(() => fake.dispatchEvent(new MessageEvent('message', { data })), 5);
@@ -106,8 +121,29 @@ try {
   await page.getByRole('button', { name: 'Ask', exact: true }).click();
   await page.locator('.answer', { hasText: 'Battery life matters' }).first().waitFor();
   await page.screenshot({ path: `${shots}/5-ask.png` });
-  await page.locator('.scrim').click();
+  await page.keyboard.press('Escape');
   await page.waitForTimeout(300);
+
+  // Smart answers: opt in, ask, get a short answer grounded in the passages search found.
+  step('Smart answers (on-device model, mocked).');
+  await page.getByRole('button', { name: 'Settings' }).click();
+  await page.locator('.row', { hasText: 'Smart answers' }).locator('input').check();
+  await page.getByRole('button', { name: 'Close Settings' }).click();
+  await page.waitForTimeout(300);
+  await page.getByRole('button', { name: 'Ask the document' }).click();
+  await page.getByLabel('Question').fill('why does battery matter?');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  await page.locator('.answer.smart', { hasText: 'the reader saves power' }).waitFor({ timeout: 10000 });
+  const prompt = await page.evaluate(() => window.__llmPrompts?.[0] ?? '');
+  if (!prompt.includes('Battery life matters to every listener') || !prompt.includes('why does battery matter?')) fail('model prompt missing excerpts or question');
+  if ((await page.locator('.answer').count()) < 2) fail('search results should still show under the smart answer');
+  await page.screenshot({ path: `${shots}/5b-smart.png` });
+  const before2 = await page.evaluate(() => window.__synth.length);
+  await page.locator('.answer.smart').getByRole('button', { name: 'Listen' }).click();
+  await page.waitForFunction((n) => window.__synth.length > n, before2, { timeout: 10000 });
+  const spoken = await page.evaluate(() => window.__synth.at(-1).text);
+  if (spoken.includes('*')) fail('markdown leaked into speech');
+  await page.locator('.play').click();
 
   // Chapters.
   step('Chapters.');

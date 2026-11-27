@@ -20,6 +20,12 @@ no Play Store, no fees.
 - **Key points mode** reads only the most important sentences of each section.
 - **Ask the document** by typing or speaking a question. It finds where the document answers it
   and reads that part aloud. Asking "summarize this" gives a quick summary.
+- **Scanned PDFs** (photos of pages) are recognized on the phone with Tesseract. This runs once
+  per document, and the same cleanup (headers, page numbers, headings) applies.
+- **Smart answers (beta, opt-in).** A small AI model (Qwen2.5 0.5B, about 0.5 GB, downloaded
+  once) runs on the phone. It turns the passages the search found into a short spoken answer and
+  can explain the current part in simple words. It runs only when you ask, sees only a few short
+  passages, caches its answers, and unloads after 2 idle minutes.
 - Chapters from the PDF outline or detected headings, highlighted text that follows the voice,
   tap any sentence to jump to it, 0.8–2× speed, lock-screen controls, and it remembers where
   you stopped.
@@ -34,6 +40,7 @@ no Play Store, no fees.
 | Audio cache (250 MB, oldest removed first) | Replaying or going back costs nothing |
 | Speed changes via playback rate | Changing speed never re-generates audio |
 | Adaptive engine | Uses the graphics chip when it has one. Switches to the phone voice when the battery is under 15%, or when the phone can't keep up with real time |
+| Cheap search first, AI second | The language model never reads the whole document, only the 3 passages search found |
 | Lazy loading, auto-unload | The model loads only when you press play, and unloads after 4 idle minutes or when the app is in the background |
 | Multi-threading (`_headers`) | The voice finishes each sentence sooner, so the phone gets back to sleep faster |
 
@@ -59,7 +66,7 @@ The first time you press play, the voice downloads once (about 90 MB), so use Wi
 npm install          # .npmrc skips a native postinstall the browser app doesn't need
 npm run dev          # http://localhost:5173
 npm test             # unit tests: PDF layout, speech rules, buffering, power planning, search
-npm run build && node tests/e2e/smoke.mjs   # real-browser test with a fake voice model
+npm run build && npm run e2e   # real-browser test (voice and AI models replaced by fakes; OCR is real)
 npm run fixtures     # regenerate test PDFs (needs Python + reportlab)
 ```
 
@@ -71,5 +78,17 @@ npm run fixtures     # regenerate test PDFs (needs Python + reportlab)
 - `src/power/power.ts`: device detection and voice/battery plan
 - `src/player/`: burst buffering and the player (natural and phone voice, lock-screen controls)
 - `src/tts/`: Kokoro worker, phone voice, WAV encoding
-- `src/smart/`: key points (TF-IDF) and ask-the-document (BM25)
+- `src/smart/`: key points (TF-IDF), ask-the-document (BM25), and the optional on-device language model
+- `src/pdf/ocr.ts`: on-device text recognition for scanned pages
 - `src/store/db.ts`: library, progress and audio cache in IndexedDB
+
+## What still needs testing on a real phone
+
+The automated tests cover the whole app in a real browser engine, but the voice model and the
+language model are replaced by stand-ins there, because the test machine can't download them.
+On your phone, check:
+
+- the natural voice's speed. Auto switches to the phone voice by itself if the phone is too slow.
+- listening with the screen locked. iOS may pause web apps in the background; the app prepares
+  audio ahead to cover this.
+- smart answers on older iPhones, which may not have enough memory for the 0.5 GB model.

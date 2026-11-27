@@ -153,7 +153,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 }
 .sheet.show { transform: none; }
 .sheet .grab { width: 40px; height: 5px; border-radius: 3px; background: var(--line); margin: 4px auto 10px; }
-.sheet h3 { margin: 4px 0 12px; font-size: 18px; }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+.sheet h3 { margin: 0; font-size: 18px; }
 .sheet-inner { max-width: 680px; margin: 0 auto; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .row label { flex: 1; }
@@ -172,6 +173,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .ask-box input { flex: 1; font: inherit; color: var(--text); background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
 .ask-box .chip { height: auto; }
 .answer { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-top: 12px; font-family: var(--font-read); }
+.answer.smart { border-color: var(--accent); }
 .answer .actions { display: flex; gap: 8px; margin-top: 10px; font-family: var(--font-ui); }
 .hint { color: var(--muted); font-size: 14px; }
 .btn { padding: 10px 14px; border-radius: 12px; background: var(--surface-2); font-weight: 600; font-size: 14px; }
