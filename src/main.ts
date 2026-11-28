@@ -86,6 +86,18 @@ player.setMode(settings.power);
 
 watchBattery((battery) => player.setDevice({ ...device, battery }));
 
+// Audio saved by older versions may be distorted (they ran the voice in half precision): clear it once.
+const AUDIO_VERSION = '2';
+try {
+  if (localStorage.getItem('voice-reader:audio-version') !== AUDIO_VERSION) {
+    clearAudio()
+      .then(() => localStorage.setItem('voice-reader:audio-version', AUDIO_VERSION))
+      .catch(() => {});
+  }
+} catch {
+  /* storage unavailable */
+}
+
 // Free the voice model's memory when the app is in the background and not speaking.
 // (iOS closes memory-heavy background pages; reloading from cache takes a few seconds.)
 document.addEventListener('visibilitychange', () => {
