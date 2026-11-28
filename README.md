@@ -52,9 +52,9 @@ Battery saver.
 You need to host the built app once. It's free:
 
 1. Go to [Cloudflare Pages](https://pages.cloudflare.com), choose **Create → Pages → Connect to
-   Git**, and pick this repository. This works with private repositories.
-2. Use these build settings: root directory `voice-reader`, build command `npm run build`, output
-   directory `dist`.
+   Git**, and pick this repository.
+2. Use these build settings: build command `npm run build`, output directory `dist` (leave the
+   root directory empty).
 3. Open the `*.pages.dev` link in **Safari** on your iPhone, then tap **Share → Add to Home
    Screen**. On Android, open it in Chrome and choose **Install app**.
 
