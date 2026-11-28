@@ -22,7 +22,7 @@ export interface DeviceInfo {
 export interface VoicePlan {
   engine: 'natural' | 'system';
   device: 'webgpu' | 'wasm';
-  dtype: 'fp32' | 'fp16' | 'q8';
+  dtype: 'fp32' | 'q8';
   /** Seconds of audio to prepare ahead of the listener. */
   lookaheadSec: number;
   /** Refill only when the prepared buffer drops below this. */
@@ -83,25 +83,34 @@ export async function watchBattery(cb: (b: { level: number; charging: boolean })
   }
 }
 
-export function planVoice(mode: PowerMode, d: DeviceInfo, measuredRtf?: number): VoicePlan {
+export interface PlanContext {
+  /** Measured real-time factor of the natural voice on this phone (synthesis time ÷ audio time). */
+  rtf?: number;
+  /** Every sentence of the current document already has natural audio saved: no live work needed. */
+  prepared?: boolean;
+}
+
+export function planVoice(mode: PowerMode, d: DeviceInfo, ctx: PlanContext = {}): VoicePlan {
+  const measuredRtf = ctx.rtf;
   const lowBattery = !!d.battery && !d.battery.charging && d.battery.level <= 0.15;
   const charging = !!d.battery?.charging;
 
   if (mode === 'saver') {
     return system('Battery saver: using the phone’s built-in voice (almost no extra battery).');
   }
+  // A prepared document plays from saved audio: no synthesis, so speed and battery don't matter.
+  if (ctx.prepared) return natural();
   if (mode === 'auto' && lowBattery) {
     return system(`Battery at ${Math.round(d.battery!.level * 100)}%: switched to the phone voice to save power.`);
   }
   // If the model can't keep up with real time on this phone, it would stutter and burn battery.
-  if (mode === 'auto' && measuredRtf !== undefined && measuredRtf > 1.1) {
-    return system('This phone is too slow for the natural voice; using the phone voice instead.');
+  if (mode === 'auto' && measuredRtf !== undefined && measuredRtf > 1.05) {
+    return system('The natural voice is too slow to play live on this phone, so the phone voice is reading. Use “Prepare natural audio” to hear this document in the natural voice.');
   }
+  return natural();
 
-  // WebGPU finishes faster and idles sooner. On iPhone, keep memory modest (Safari kills heavy tabs).
-  const useGpu = d.webgpu && mode !== 'balanced' && (d.shaderF16 || !d.isIOS);
-  const device: VoicePlan['device'] = useGpu ? 'webgpu' : 'wasm';
-  const dtype: VoicePlan['dtype'] = useGpu ? (d.shaderF16 ? 'fp16' : 'fp32') : 'q8';
+  function natural(): VoicePlan {
+  const { device, dtype } = naturalEngine(mode, d);
 
   let lookaheadSec = 40;
   if (mode === 'quality' || charging) lookaheadSec = 90; // plugged in: prepare more, survive screen lock longer
@@ -114,14 +123,29 @@ export function planVoice(mode: PowerMode, d: DeviceInfo, measuredRtf?: number):
     lookaheadSec,
     refillBelowSec: Math.max(8, lookaheadSec / 3),
     reason:
-      device === 'webgpu'
-        ? `Natural voice, running on the graphics chip (${dtype === 'fp16' ? 'about 165 MB' : 'about 330 MB'} one-time download).`
-        : 'Natural voice, running on the processor (compact model, about 90 MB one-time download).',
+      ctx.prepared
+        ? 'Natural voice, playing from audio prepared in advance.'
+        : device === 'webgpu'
+          ? 'Natural voice, running on the graphics chip (about 330 MB one-time download).'
+          : 'Natural voice, running on the processor (compact model, about 90 MB one-time download).',
   };
+  }
 
   function system(reason: string): VoicePlan {
     return { engine: 'system', device: 'wasm', dtype: 'q8', lookaheadSec: 0, refillBelowSec: 0, reason };
   }
+}
+
+/**
+ * Which build of the voice model to run.
+ * - Never half precision (fp16): Kokoro produces garbled, noisy audio in fp16.
+ * - Not the graphics chip on iPhone: the full-precision model (330 MB) strains Safari's memory limit,
+ *   and Safari's WebGPU recompiles for every new sentence length, which makes it slow.
+ * So iPhones use the compact 8-bit model on the processor; other devices with WebGPU use fp32 on the GPU.
+ */
+export function naturalEngine(mode: PowerMode, d: DeviceInfo): { device: VoicePlan['device']; dtype: VoicePlan['dtype'] } {
+  const useGpu = d.webgpu && !d.isIOS && mode !== 'balanced';
+  return useGpu ? { device: 'webgpu', dtype: 'fp32' } : { device: 'wasm', dtype: 'q8' };
 }
 
 /** Rolling real-time factor: synthesis time ÷ audio duration. Below 1 means faster than real time. */
@@ -133,8 +157,12 @@ export class RtfMeter {
     if (this.samples.length > 8) this.samples.shift();
   }
   get value(): number | undefined {
-    if (this.samples.length < 3) return undefined; // first runs include warm-up; wait for a few
-    const s = [...this.samples].sort((a, b) => a - b);
+    // The very first run includes warm-up, so skip it; then two runs are enough to decide.
+    const s = this.samples.slice(1).sort((a, b) => a - b);
+    if (s.length < 2) return undefined;
     return s[s.length >> 1];
+  }
+  get count(): number {
+    return this.samples.length;
   }
 }

@@ -2,7 +2,7 @@
 import type { ReaderDoc } from '../types';
 
 const DB_NAME = 'voice-reader';
-const AUDIO_CAP_BYTES = 250 * 1024 * 1024; // ≈ 1.5 hours of speech; oldest audio is evicted first
+const AUDIO_CAP_BYTES = 800 * 1024 * 1024; // ≈ 4.5 hours of speech (prepared documents); oldest audio is evicted first
 
 export interface DocMeta {
   id: string;
@@ -104,6 +104,13 @@ export async function getProgress(id: string): Promise<Progress | undefined> {
 export async function getAudio(key: string): Promise<Blob | undefined> {
   const row = (await wrap((await store('audio')).get(key))) as AudioRow | undefined;
   return row?.blob;
+}
+
+/** Counts how many of these audio keys are saved (one read transaction, no audio loaded). */
+export async function countAudio(keys: string[]): Promise<number> {
+  const s = await store('audio');
+  const hits = await Promise.all(keys.map((k) => wrap(s.getKey(k))));
+  return hits.filter((k) => k !== undefined).length;
 }
 
 let writesSinceEvict = 0;

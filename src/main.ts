@@ -252,6 +252,7 @@ async function openReader(doc: ReaderDoc) {
   player.totalSentences = sentences.length;
   const progress = await getProgress(doc.id);
   loadPlaylist(progress?.sentence ?? 0);
+  await refreshPrepared();
   ui.setPlan(player.currentPlan);
   if (progress?.sentence) {
     highlight(player.items[player.pos], true);
@@ -259,12 +260,57 @@ async function openReader(doc: ReaderDoc) {
   }
 }
 
+// ---------------- prepare natural audio in advance ----------------
+
+const allSpeech = () => (cur ? cur.sentences.map((s) => ({ speech: s.speech, pauseMs: s.pauseAfterMs })) : []);
+let preparedCount = 0;
+let stopPreparing = false;
+
+async function refreshPrepared() {
+  const list = allSpeech();
+  preparedCount = list.length ? await player.countPrepared(list).catch(() => 0) : 0;
+  player.setPrepared(list.length > 0 && preparedCount === list.length);
+}
+
+async function togglePrepare() {
+  if (!cur) return;
+  if (player.isPreparing) {
+    stopPreparing = true;
+    return;
+  }
+  stopPreparing = false;
+  const docId = cur.doc.id;
+  // Keep the screen on while working: iOS pauses web apps when the screen locks.
+  let lock: { release(): Promise<void> } | null = null;
+  try {
+    lock = await (navigator as Navigator & { wakeLock?: { request(t: 'screen'): Promise<{ release(): Promise<void> }> } }).wakeLock?.request('screen') ?? null;
+  } catch {
+    /* not supported */
+  }
+  ui?.setPrep('Preparing natural audio… (keep the app open)');
+  const result = await player.prepareAll(
+    allSpeech(),
+    (done, total, eta) => {
+      if (cur?.doc.id !== docId) return;
+      const left = eta === undefined ? '' : eta < 90 ? ` · about ${Math.max(1, Math.round(eta))} s left` : ` · about ${Math.round(eta / 60)} min left`;
+      ui?.setPrep(`Preparing natural audio: ${Math.round((done / total) * 100)}%${left}. Tap to stop.`);
+    },
+    () => stopPreparing || cur?.doc.id !== docId,
+  );
+  lock?.release().catch(() => {});
+  ui?.setPrep(null);
+  if (result === 'done') toast('Natural audio is ready. It now plays instantly, offline and with the screen locked.');
+  else if (result === 'stopped') toast('Stopped. What was prepared is saved; tap again to continue.');
+  if (cur?.doc.id === docId) await refreshPrepared();
+  ui?.setPlan(player.currentPlan);
+}
+
 function loadPlaylist(startSentence: number) {
   if (!cur) return;
   const c = cur;
   const items = c.sentences
     .filter((s) => !settings.keyPoints || c.keep.has(s.id))
-    .map((s) => ({ speech: s.speech, pauseMs: settings.keyPoints ? Math.max(s.pauseAfterMs, 450) : s.pauseAfterMs, sentence: s.id }));
+    .map((s) => ({ speech: s.speech, pauseMs: s.pauseAfterMs, sentence: s.id })); // same audio as full mode, so saved audio is reused
   player.setItems(items, startSentence);
   for (const [id, els] of c.spans) els.forEach((el) => el.classList.toggle('dim', settings.keyPoints && !c.keep.has(id)));
   ui?.setTotal(player.items.length);
@@ -383,7 +429,9 @@ function buildPlayerBar() {
   const playBtn = h('button', { class: 'play', 'aria-label': 'Play', onclick: () => player.toggle() }, icon(I.play));
   const speedBtn = h('button', { class: 'chip', 'aria-label': 'Speed', onclick: () => cycleSpeed() }, `${settings.rate}×`);
   const keyBtn = h('button', { class: `chip${settings.keyPoints ? ' on' : ''}`, 'aria-pressed': String(settings.keyPoints), onclick: () => toggleKeyPoints() }, icon(I.spark), 'Key');
-  const status = h('div', { class: 'status', 'aria-live': 'polite' }, '');
+  const status = h('button', { class: 'status', 'aria-live': 'polite', onclick: () => canPrepare && togglePrepare() }, '');
+  let prepText: string | null = null;
+  let canPrepare = false;
   let planText = '';
   let state: PlayerState = 'idle';
 
@@ -421,8 +469,14 @@ function buildPlayerBar() {
     return sec < 90 ? `${Math.max(1, Math.round(sec))} s left` : `${Math.round(sec / 60)} min left`;
   }
   function renderStatus() {
-    status.textContent =
-      state === 'loading' ? 'Starting the natural voice…' : state === 'buffering' ? 'Preparing audio…' : planText;
+    status.textContent = prepText
+      ? prepText
+      : state === 'loading'
+        ? 'Starting the natural voice…'
+        : state === 'buffering'
+          ? 'Making the next sentence…'
+          : planText;
+    status.classList.toggle('action', canPrepare);
   }
 
   return {
@@ -446,7 +500,22 @@ function buildPlayerBar() {
       slider.max = String(Math.max(0, n - 1));
     },
     setPlan(p: VoicePlan) {
-      planText = p.engine === 'natural' ? 'Natural voice' + (settings.keyPoints ? ' · Key points' : '') : 'Phone voice (battery saver)' + (settings.keyPoints ? ' · Key points' : '');
+      const kp = settings.keyPoints ? ' · Key points' : '';
+      const ready = p.reason.includes('prepared in advance');
+      const slow = p.engine === 'system' && settings.power !== 'saver';
+      canPrepare = slow || player.isPreparing;
+      planText = ready
+        ? 'Natural voice · prepared' + kp
+        : p.engine === 'natural'
+          ? 'Natural voice' + kp
+          : slow
+            ? 'Phone voice · Tap here to prepare the natural voice' + kp
+            : 'Phone voice (battery saver)' + kp;
+      renderStatus();
+    },
+    setPrep(t: string | null) {
+      prepText = t;
+      canPrepare = t !== null || canPrepare;
       renderStatus();
     },
     setSpeed(r: number) {
@@ -745,6 +814,7 @@ async function openSettings() {
           settings.voiceId = v;
           saveSettings();
           player.setVoice(v);
+          refreshPrepared().then(() => ui?.setPlan(player.currentPlan));
         }),
       ),
       sysVoices.length
@@ -788,7 +858,20 @@ async function openSettings() {
         h('label', {}, 'Storage', storage),
         h('button', { class: 'btn danger', onclick: async () => (await clearAudio(), (storage.textContent = '0 MB of saved audio.')) }, 'Clear audio'),
       ),
-      h('p', { class: 'hint' }, `Private by design: your PDFs never leave this phone. Graphics acceleration: ${device.webgpu ? 'available' : 'not available'}.`),
+      cur
+        ? row(
+            'Prepare natural audio',
+            `Makes the natural voice for this whole document in advance (${preparedCount} of ${cur.sentences.length} sentences ready). Then it plays instantly, offline, and with the screen locked. Best done while charging.`,
+            h('button', { class: 'btn primary', onclick: () => togglePrepare() }, player.isPreparing ? 'Stop' : preparedCount === cur.sentences.length ? 'Ready' : 'Prepare'),
+          )
+        : null,
+      h(
+        'p',
+        { class: 'hint' },
+        `Private by design: your PDFs never leave this phone. ` +
+          `Voice speed on this phone: ${player.speed === undefined ? 'not measured yet' : `${(1 / player.speed).toFixed(1)}× real time${player.speed > 1 ? ' (too slow for live playback; use Prepare)' : ''}`}. ` +
+          `Multi-core: ${self.crossOriginIsolated ? 'on' : 'off'}. Graphics acceleration: ${device.webgpu ? 'available' : 'not available'}.`,
+      ),
     ),
   );
 }

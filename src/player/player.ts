@@ -1,5 +1,5 @@
-import { planVoice, RtfMeter, type DeviceInfo, type PowerMode, type VoicePlan } from '../power/power';
-import { getAudio, hashText, putAudio, saveProgress } from '../store/db';
+import { naturalEngine, planVoice, RtfMeter, type DeviceInfo, type PowerMode, type VoicePlan } from '../power/power';
+import { countAudio, getAudio, hashText, putAudio, saveProgress } from '../store/db';
 import type { NaturalVoice } from '../tts/natural';
 import type { SystemVoice } from '../tts/system';
 import { estimateSeconds, nextToPrepare } from './buffer';
@@ -37,6 +37,13 @@ export class Player {
   private filling = false;
   private pumping = false;
   private rtf = new RtfMeter();
+  /** Every sentence of the document has saved natural audio. */
+  private prepared = false;
+  private preparing = false;
+  /** Set when a sentence took far too long to make: treat this phone as too slow for live synthesis. */
+  private forcedSlow = false;
+  private playedAny = false;
+  private stallTimer: ReturnType<typeof setTimeout> | undefined;
   private plan: VoicePlan;
   private gen = 0; // bumps on every seek/stop so stale async work is ignored
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -48,7 +55,7 @@ export class Player {
     private device: DeviceInfo,
     private on: PlayerEvents,
   ) {
-    this.plan = planVoice(this.mode, device);
+    this.plan = planVoice(this.mode, device, this.ctx());
     audio.preload = 'auto';
     (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
     audio.addEventListener('ended', () => this.advance());
@@ -73,6 +80,7 @@ export class Player {
   setVoice(id: string): void {
     if (id === this.voiceId) return;
     this.voiceId = id;
+    this.prepared = false; // saved audio is per voice
     this.items = this.items.map((it) => ({ ...it, key: this.keyFor(it.speech, it.pauseMs) }));
     this.dropBuffer();
     if (this.state === 'playing' || this.state === 'buffering') this.restartCurrent();
@@ -166,19 +174,35 @@ export class Player {
     return `${this.voiceId}|${pauseMs}|${hashText(speech)}`;
   }
 
+  private ctx() {
+    return { rtf: this.forcedSlow ? 9 : this.rtf.value, prepared: this.prepared };
+  }
+
   private setState(s: PlayerState) {
     this.state = s;
+    clearTimeout(this.stallTimer);
+    // Stall guard: never leave the listener in silence. If live synthesis can't produce the next
+    // sentence quickly, switch (in Auto) to the phone voice instead of waiting.
+    if (s === 'buffering' && this.mode === 'auto' && this.plan.engine === 'natural' && !this.prepared) {
+      const pos = this.pos;
+      this.stallTimer = setTimeout(() => {
+        if (this.state === 'buffering' && this.pos === pos && this.plan.engine === 'natural' && !this.prepared) {
+          this.forcedSlow = true;
+          this.replan();
+        }
+      }, this.playedAny ? 6000 : 20000); // the very first sentence includes model warm-up
+    }
     this.on.state(s);
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = s === 'playing' ? 'playing' : 'paused';
   }
 
   private replan() {
     const before = this.plan;
-    this.plan = planVoice(this.mode, this.device, this.rtf.value);
+    this.plan = planVoice(this.mode, this.device, this.ctx());
     this.on.plan(this.plan);
     if (before.engine !== this.plan.engine || before.device !== this.plan.device || before.dtype !== this.plan.dtype) {
       if (before.engine !== this.plan.engine) this.on.notice(this.plan.reason);
-      if (this.plan.engine === 'system') this.natural.unload();
+      if (this.plan.engine === 'system' && !this.preparing) this.natural.unload();
       this.dropBuffer();
       if (this.state === 'playing' || this.state === 'buffering') this.restartCurrent();
     }
@@ -221,6 +245,7 @@ export class Player {
     const r = this.ready.get(item.key);
     if (r) {
       this.setState('playing');
+      this.playedAny = true;
       this.audio.src = r.url;
       this.audio.playbackRate = this.rate;
       this.audio.play().catch((e) => {
@@ -305,8 +330,73 @@ export class Player {
   }
 
   private replanIfSlow() {
-    const v = this.rtf.value;
-    if (v !== undefined && v > 1.1 && this.plan.engine === 'natural') this.replan();
+    if (this.rtf.value !== undefined && this.plan.engine === 'natural' && !this.prepared) this.replan();
+  }
+
+  // ---------------- prepare in advance ----------------
+
+  get isPreparing(): boolean {
+    return this.preparing;
+  }
+
+  /** Measured speed of live synthesis (seconds of work per second of audio), if known. */
+  get speed(): number | undefined {
+    return this.rtf.value;
+  }
+
+  /** How many of these sentences already have natural audio saved for the current voice. */
+  countPrepared(list: { speech: string; pauseMs: number }[]): Promise<number> {
+    return countAudio(list.map((x) => this.keyFor(x.speech, x.pauseMs)));
+  }
+
+  setPrepared(v: boolean): void {
+    if (this.prepared === v) return;
+    this.prepared = v;
+    this.replan();
+  }
+
+  /**
+   * Makes natural audio for every sentence ahead of time and saves it. Afterwards the document
+   * plays instantly, offline, and with the screen locked, with no live work at all.
+   */
+  async prepareAll(
+    list: { speech: string; pauseMs: number }[],
+    onProgress: (done: number, total: number, etaSec?: number) => void,
+    shouldStop: () => boolean,
+  ): Promise<'done' | 'stopped' | 'error'> {
+    if (this.preparing) return 'stopped';
+    this.preparing = true;
+    try {
+      const { device, dtype } = naturalEngine(this.mode === 'saver' ? 'auto' : this.mode, this.device);
+      await this.natural.load({ ...this.plan, engine: 'natural', device, dtype });
+      let done = 0;
+      let workSec = 0;
+      let audioSec = 0;
+      let leftChars = list.reduce((n, x) => n + x.speech.length, 0);
+      for (const x of list) {
+        if (shouldStop()) return 'stopped';
+        const key = this.keyFor(x.speech, x.pauseMs);
+        if (!(await getAudio(key))) {
+          const out = await this.natural.synth(x.speech, this.voiceId, x.pauseMs);
+          await putAudio(key, this.docId, out.blob);
+          this.rtf.add(out.synthMs, out.durationSec);
+          workSec += out.synthMs / 1000;
+          audioSec += out.durationSec;
+        }
+        leftChars -= x.speech.length;
+        done++;
+        // Remaining time ≈ remaining speech (≈15 chars/s) × measured work per second of audio.
+        const eta = audioSec > 3 ? (leftChars / 15) * (workSec / audioSec) : undefined;
+        onProgress(done, list.length, eta);
+      }
+      this.setPrepared(true);
+      return 'done';
+    } catch (e) {
+      if ((e as Error).message !== 'unloaded') this.on.notice(`Could not prepare audio: ${(e as Error).message}`);
+      return 'error';
+    } finally {
+      this.preparing = false;
+    }
   }
 
   private persist(now = false) {

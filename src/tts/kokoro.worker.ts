@@ -1,12 +1,12 @@
 /// <reference lib="webworker" />
 /**
  * Runs the Kokoro voice model off the main thread so scrolling and the player stay smooth.
- * The model (~90–330 MB depending on precision) downloads once and is cached by the browser.
+ * The model (about 90 MB compact or 330 MB full precision) downloads once and is cached by the browser.
  */
 import { KokoroTTS, type GenerateOptions } from 'kokoro-js';
 
 type Msg =
-  | { type: 'load'; device: 'webgpu' | 'wasm'; dtype: 'fp32' | 'fp16' | 'q8' }
+  | { type: 'load'; device: 'webgpu' | 'wasm'; dtype: 'fp32' | 'q8' }
   | { type: 'synth'; id: number; text: string; voice: string }
   | { type: 'unload' };
 
@@ -17,7 +17,7 @@ let loadedKey = '';
 
 const post = (m: unknown, transfer: Transferable[] = []) => (self as DedicatedWorkerGlobalScope).postMessage(m, transfer);
 
-async function load(device: 'webgpu' | 'wasm', dtype: 'fp32' | 'fp16' | 'q8'): Promise<KokoroTTS> {
+async function load(device: 'webgpu' | 'wasm', dtype: 'fp32' | 'q8'): Promise<KokoroTTS> {
   const key = device + dtype;
   if (tts && loadedKey === key) return tts;
   if (loading && loadedKey === key) return loading;

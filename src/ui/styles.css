@@ -138,7 +138,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 }
 .chip.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .chip svg { width: 18px; height: 18px; }
-.status { font-size: 12px; color: var(--muted); text-align: center; min-height: 16px; margin-top: 4px; }
+.status { display: block; width: 100%; font-size: 12px; color: var(--muted); text-align: center; min-height: 16px; margin-top: 4px; }
+.status.action { color: var(--accent); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 

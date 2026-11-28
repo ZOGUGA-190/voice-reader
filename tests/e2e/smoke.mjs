@@ -27,6 +27,15 @@ try {
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
   await page.addInitScript(() => {
     window.__synth = [];
+    window.__synthDelay = 20;
+    window.__spoken = [];
+    // Headless Chromium has no system voices: stand in for the phone voice.
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: {
+        speak(u) { window.__spoken.push(u.text); setTimeout(() => u.onend && u.onend(), 80); },
+        cancel() {}, getVoices() { return []; }, addEventListener() {},
+      },
+    });
     const Real = window.Worker;
     window.Worker = function (url, opts) {
       if (String(url).includes('llm')) {
@@ -54,7 +63,8 @@ try {
           // 0.25 s of tone per sentence keeps the test fast.
           const sr = 24000, n = sr / 4, a = new Float32Array(n);
           for (let i = 0; i < n; i++) a[i] = 0.2 * Math.sin(i / 8);
-          setTimeout(() => fake.dispatchEvent(new MessageEvent('message', { data: { type: 'audio', id: m.id, samples: a, sampleRate: sr, ms: 20 } })), 20);
+          const d = window.__synthDelay;
+          setTimeout(() => fake.dispatchEvent(new MessageEvent('message', { data: { type: 'audio', id: m.id, samples: a, sampleRate: sr, ms: d } })), d);
         }
       };
       fake.terminate = () => {};
@@ -109,10 +119,10 @@ try {
 
   // Key points mode dims the rest.
   step('Key points mode dims the rest.');
-  await page.getByRole('button', { name: 'Key' }).click();
+  await page.getByRole('button', { name: 'Key', exact: true }).click();
   if ((await page.locator('.s.dim').count()) === 0) fail('key points mode dimmed nothing');
   await page.screenshot({ path: `${shots}/4-keypoints.png` });
-  await page.getByRole('button', { name: 'Key' }).click();
+  await page.getByRole('button', { name: 'Key', exact: true }).click();
 
   // Ask the document.
   step('Ask the document.');
@@ -184,6 +194,31 @@ try {
   if (/\bPage \d\b/.test(joined)) fail('OCR page numbers not removed');
   if (!(await page.locator('.scan-note').innerText()).includes('recognized')) fail('OCR note missing');
   await page.screenshot({ path: `${shots}/8-ocr.png` });
+
+  // A phone too slow for live synthesis (like the user's iPhone): no long silence, then Prepare fixes it.
+  step('Slow phone: stall guard switches to the phone voice, then Prepare makes natural audio.');
+  // Like the recording: the first sentence plays, then the next one takes far too long to make.
+  await page.locator('.play').click();
+  await page.waitForFunction(() => window.__synth.length >= 1 && document.querySelector('.s.on'), null, { timeout: 10000 });
+  await page.locator('.play').click(); // pause
+  await page.evaluate(() => (window.__synthDelay = 15000));
+  await page.locator('.reader p .s').last().click(); // jump to a sentence with no audio yet
+  await page.locator('.status', { hasText: 'Tap here to prepare' }).waitFor({ timeout: 9000 });
+  await page.waitForFunction(() => window.__spoken.length > 0, null, { timeout: 5000 });
+  await page.screenshot({ path: `${shots}/9-slow-fallback.png` });
+  await page.evaluate(() => (window.__synthDelay = 20));
+  await page.locator('.status').click();
+  await page.locator('.toast', { hasText: 'Natural audio is ready' }).waitFor({ timeout: 20000 });
+  await page.locator('.status', { hasText: 'Natural voice · prepared' }).waitFor({ timeout: 5000 });
+  // Even though this phone is "slow", a prepared document plays natural audio straight from storage.
+  await page.evaluate(() => (window.__synthDelay = 15000));
+  const before3 = await page.evaluate(() => window.__synth.length);
+  await page.locator('.s').first().click();
+  await page.waitForFunction(() => document.querySelector('.player .play')?.getAttribute('aria-label') === 'Pause', null, { timeout: 5000 });
+  await page.waitForTimeout(1500);
+  if ((await page.locator('.status').innerText()).includes('Making the next sentence')) fail('prepared document still waits for synthesis');
+  if ((await page.evaluate(() => window.__synth.length)) !== before3) fail('prepared document re-synthesized audio');
+  await page.screenshot({ path: `${shots}/10-prepared.png` });
 
   const real = errors.filter((e) => !/favicon|ERR_|net::/.test(e));
   if (real.length) fail('page errors: ' + real.join(' | '));
